@@ -7,6 +7,7 @@ import {
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
   getCurrentTools,
+  parseToolCallArguments,
   ToolCallArgumentsStream,
   type Api,
   type AssistantMessage,
@@ -114,15 +115,22 @@ function retryable(status: number): boolean {
 // says, else 1s doubled each time (1s, 2s, 4s…). null when the wait it asks
 // for is a minute or more, or would take the waiting past a minute in all.
 const RETRY_WAIT_CAP_MS = 60_000;
-function retryWait(response: Response, attempt: number, waited: number): number | null {
-  const ms = response.headers.get("retry-after-ms");
-  const after = response.headers.get("retry-after");
+// A header's number, or nothing: blank, "Infinity" and the like are no wait.
+function headerNumber(value: string | null): number | undefined {
+  const text = value?.trim();
+  if (!text) return undefined;
+  const number = Number(text);
+  return Number.isFinite(number) ? number : undefined;
+}
+function retryWait(response: Response | undefined, attempt: number, waited: number): number | null {
+  const ms = headerNumber(response?.headers.get("retry-after-ms") ?? null);
+  const after = response?.headers.get("retry-after")?.trim();
   let asked: number | undefined;
-  if (ms && !Number.isNaN(Number(ms))) asked = Number(ms);
+  if (ms !== undefined) asked = ms;
   else if (after) {
-    const seconds = Number(after);
-    asked = Number.isNaN(seconds) ? Date.parse(after) - Date.now() : seconds * 1000;
-    if (Number.isNaN(asked)) asked = undefined;
+    const seconds = headerNumber(after);
+    const date = seconds === undefined ? Date.parse(after) : Number.NaN;
+    asked = seconds !== undefined ? seconds * 1000 : Number.isNaN(date) ? undefined : date - Date.now();
   }
   const wait = asked !== undefined ? Math.max(0, asked) : 1000 * 2 ** attempt;
   if (wait >= RETRY_WAIT_CAP_MS || waited + wait > RETRY_WAIT_CAP_MS) return null;
@@ -140,19 +148,35 @@ async function sendWithRetries(
 ): Promise<Response> {
   let waited = 0;
   for (let attempt = 0; ; attempt++) {
-    const response = await send();
+    let response: Response;
+    try {
+      response = await send();
+    } catch (error) {
+      // A connection that failed before any reply (reset, DNS, TLS) may
+      // pass on the next try; an abort, a timeout or the last try may not.
+      if (signal?.aborted || attempt >= retries || (error as Error)?.name === "AbortError" || (error as Error)?.name === "TimeoutError") throw error;
+      const wait = retryWait(undefined, attempt, waited);
+      if (wait === null) throw error;
+      waited += wait;
+      await sleep(wait, signal);
+      continue;
+    }
     if (response.ok || attempt >= retries || !retryable(response.status)) return response;
     const wait = retryWait(response, attempt, waited);
     if (wait === null) return response;
     await response.body?.cancel().catch(() => {});
     waited += wait;
-    await new Promise<void>((resolve, reject) => {
-      if (signal?.aborted) return reject(signal.reason);
-      const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, wait);
-      const stop = () => { clearTimeout(timer); reject(signal!.reason); };
-      signal?.addEventListener("abort", stop, { once: true });
-    });
+    await sleep(wait, signal);
   }
+}
+
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(timer); reject(signal!.reason); };
+    signal?.addEventListener("abort", stop, { once: true });
+  });
 }
 
 function firstHeader(headers: ProviderHeaders | Record<string, string> | undefined, name: string): string | undefined {
@@ -190,17 +214,26 @@ function updateUsage(output: AssistantMessage, usage: LanguageModelUsage, model:
   output.usage.input = input;
   // Output includes the thinking tokens (thoughtsTokenCount), as pi counts them.
   output.usage.output = usage.outputTokens ?? 0;
-  output.usage.reasoning = usage.outputTokenDetails.reasoningTokens ?? 0;
+  // Only a breakdown the provider gave: Claude often reports none.
+  const reasoning = usage.outputTokenDetails.reasoningTokens;
+  if (reasoning != null) output.usage.reasoning = reasoning;
+  else delete output.usage.reasoning;
   output.usage.cacheRead = cacheRead;
   output.usage.cacheWrite = cacheWrite;
+  // Claude's one-hour cache writes cost twice the input price, against
+  // 1.25× for five-minute ones; pi prices them apart when told how many.
+  const hour = ((usage.raw as { cache_creation?: { ephemeral_1h_input_tokens?: unknown } } | undefined)?.cache_creation)?.ephemeral_1h_input_tokens;
+  if (typeof hour === "number" && hour > 0) output.usage.cacheWrite1h = Math.min(hour, cacheWrite);
+  else delete output.usage.cacheWrite1h;
   output.usage.totalTokens = input + output.usage.output + cacheRead + cacheWrite;
   calculateCost(model, output.usage);
 }
 
 // A part's signature, as the SDK reports it: Gemini's thoughtSignature
-// under its metadata names (vertex, googleVertex), Claude's thinking
-// signature, or its redacted thinking, under anthropic.
-function signatureOf(metadata: unknown): { signature?: string; redacted?: boolean } {
+// under its metadata names (vertex, googleVertex), whole on its part;
+// Claude's thinking signature, which arrives as signature_delta fragments
+// to be joined; or Claude's redacted thinking, whole.
+function signatureOf(metadata: unknown): { signature?: string; redacted?: boolean; fragment?: boolean } {
   if (!metadata || typeof metadata !== "object") return {};
   for (const key of [VERTEX_OPTIONS, "googleVertex", "google"]) {
     const signature = ((metadata as Record<string, unknown>)[key] as { thoughtSignature?: unknown } | undefined)?.thoughtSignature;
@@ -208,7 +241,7 @@ function signatureOf(metadata: unknown): { signature?: string; redacted?: boolea
   }
   const claude = (metadata as Record<string, unknown>)[ANTHROPIC_OPTIONS] as { signature?: unknown; redactedData?: unknown } | undefined;
   if (typeof claude?.redactedData === "string" && claude.redactedData) return { signature: claude.redactedData, redacted: true };
-  if (typeof claude?.signature === "string" && claude.signature) return { signature: claude.signature };
+  if (typeof claude?.signature === "string" && claude.signature) return { signature: claude.signature, fragment: true };
   return {};
 }
 const thoughtSignatureOf = (metadata: unknown) => signatureOf(metadata).signature;
@@ -219,12 +252,15 @@ function finishDetailsOf(metadata: unknown): VertexFinishDetails | undefined {
   return entry && typeof entry === "object" ? (entry as VertexFinishDetails) : undefined;
 }
 
-function parseToolInput(input: unknown): ToolCall["arguments"] {
-  const parsed: unknown = typeof input === "string" ? JSON.parse(input || "{}") : input ?? {};
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    return parsed as ToolCall["arguments"];
-  }
-  throw new Error("Portkey returned tool arguments that are not a JSON object");
+// A finished call's arguments. Text that is no JSON object (cut off by the
+// length limit, or malformed) is the model's mistake, not the stream's: the
+// call keeps its place with empty arguments and pi's argumentsError, so the
+// error goes back to the model instead of the whole answer being lost. An
+// object the SDK parsed already is taken as it is, whatever the schema says:
+// pi validates (and coerces) arguments itself.
+function toolArguments(input: unknown): Pick<ToolCall, "arguments" | "argumentsError"> {
+  if (input && typeof input === "object" && !Array.isArray(input)) return { arguments: input as ToolCall["arguments"] };
+  return parseToolCallArguments(typeof input === "string" ? input : input == null ? undefined : JSON.stringify(input));
 }
 
 function streamPortkeyVertex(
@@ -251,7 +287,7 @@ function streamPortkeyVertex(
         totalTokens: 0,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       },
-      stopReason: "stop",
+      stopReason: "pending",
       timestamp: Date.now(),
     };
     const textBlocks = new Map<string, StreamBlockState>();
@@ -265,8 +301,8 @@ function streamPortkeyVertex(
       if (signature) block.textSignature = signature;
     };
     const signThinking = (block: ThinkingContent, metadata: unknown) => {
-      const { signature, redacted } = signatureOf(metadata);
-      if (signature) block.thinkingSignature = signature;
+      const { signature, redacted, fragment } = signatureOf(metadata);
+      if (signature) block.thinkingSignature = fragment ? (block.thinkingSignature ?? "") + signature : signature;
       if (redacted) block.redacted = true;
     };
 
@@ -307,10 +343,34 @@ function streamPortkeyVertex(
       return state;
     };
 
-    const timeout = options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined;
+    // timeoutMs bounds silence, not length: the wait for the reply, then
+    // each gap between stream events, as the OpenAI and Anthropic SDKs time
+    // a request (pi's timeoutMs). A long answer that keeps streaming is not
+    // cut off; one that stalls is.
+    const idle = new AbortController();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutMs = options?.timeoutMs;
+    const rearm = () => {
+      if (timeoutMs === undefined) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => idle.abort(new DOMException(`no reply for ${timeoutMs} ms`, "TimeoutError")), timeoutMs);
+    };
+    const timeout = timeoutMs === undefined ? undefined : idle.signal;
+    let started = false;
+    const start = () => {
+      if (started) return;
+      started = true;
+      stream.push({ type: "start", partial: output });
+    };
     let traceId: string | undefined;
     let refusal: string | undefined;
     try {
+      // setTimeout takes up to 2^31 - 1 ms; anything else is no timeout a
+      // timer can keep, and is refused before anything is sent.
+      if (timeoutMs !== undefined && !(Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2_147_483_647)) {
+        throw new Error(`portkey-vertex: timeoutMs must be a positive number of milliseconds up to 2147483647, not ${timeoutMs}`);
+      }
+      rearm();
       const portkeyApiKey = options?.apiKey;
       if (!portkeyApiKey) throw new Error("portkey-vertex: no account is signed in (Providers → Portkey Vertex → sign in)");
 
@@ -328,14 +388,20 @@ function streamPortkeyVertex(
       const requestHeaders = withoutCouriers(Object.fromEntries(
         Object.entries(options?.headers ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
       ));
-      const configured = withoutCouriers(resolveTemplateHeaders(configuredHeaders, env));
+      // pi's contract: a header given as null suppresses a default of the
+      // same name (the config's, or x-portkey-debug from the log switch).
+      // The key header is the account's own and is never suppressed.
+      const suppressed = new Set(Object.entries(options?.headers ?? {}).filter(([, value]) => value === null).map(([name]) => name.toLowerCase()));
+      suppressed.delete("x-portkey-api-key");
+      const unsuppressed = (record: Record<string, string>) => Object.fromEntries(Object.entries(record).filter(([name]) => !suppressed.has(name.toLowerCase())));
+      const configured = unsuppressed(withoutCouriers(resolveTemplateHeaders(configuredHeaders, env)));
 
       const send = options?.fetch ?? globalThis.fetch;
       const signal = timeout
         ? AbortSignal.any([...(options?.signal ? [options.signal] : []), timeout])
         : options?.signal;
       const family = familyOf(model.id);
-      const headers = providerHeaders(portkeyApiKey, { ...configured, ...switchHeaders(switches, configured) });
+      const headers = providerHeaders(portkeyApiKey, unsuppressed({ ...configured, ...switchHeaders(switches, configured) }));
       const fetchThroughPortkey = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
         const sent = new Headers(init?.headers);
         for (const name of DROPPED_HEADERS) sent.delete(name);
@@ -348,6 +414,7 @@ function streamPortkeyVertex(
         // The body is a string, so it can be sent again as it is.
         const retries = typeof init.body === "string" || init.body == null ? switches.retry : 0;
         const response = await sendWithRetries(() => send(url, init), retries, signal);
+        rearm();
         traceId = response.headers.get("x-portkey-trace-id") ?? undefined;
         // A refusal is the gateway's own or Google's: read its body once
         // here, since the SDK only keeps the text of an error it recognises.
@@ -392,13 +459,15 @@ function streamPortkeyVertex(
         onError: () => {},
       });
 
-      stream.push({ type: "start", partial: output });
-
       let finished = false;
       let finishReason: FinishReason | undefined;
       let rawFinishReason: string | undefined;
       let finishDetails: VertexFinishDetails | undefined;
       for await (const part of result.stream) {
+        rearm();
+        // start once the request has answered: one refused before any reply
+        // ends as an error alone, as pi's own adapters end it.
+        if (part.type !== "error" && part.type !== "abort" && part.type !== "start" && part.type !== "start-step") start();
         if (part.type === "raw" && options?.onProviderStreamEvent) {
           try { await options.onProviderStreamEvent(part.rawValue, model); } catch {}
         }
@@ -452,6 +521,9 @@ function streamPortkeyVertex(
             break;
           }
           case "tool-input-start":
+            // The SDK streams input of a call the model runs itself too; it
+            // is no pi tool call (see tool-call below).
+            if (part.providerExecuted) break;
             ensureToolBlock(part.id, part.toolName, part.providerMetadata);
             break;
           case "tool-input-delta": {
@@ -472,7 +544,10 @@ function streamPortkeyVertex(
             state.ended = true;
             const block = output.content[state.contentIndex];
             if (block.type !== "toolCall") break;
-            block.arguments = parseToolInput(part.input);
+            const parsed = toolArguments(part.input);
+            block.arguments = parsed.arguments;
+            if (parsed.argumentsError) block.argumentsError = parsed.argumentsError;
+            else delete block.argumentsError;
             const signature = thoughtSignatureOf(part.providerMetadata);
             if (signature) block.thoughtSignature = signature;
             delete state.arguments;
@@ -481,11 +556,17 @@ function streamPortkeyVertex(
           }
           case "finish-step":
             finishDetails = finishDetailsOf(part.providerMetadata);
+            if (part.response?.id) output.responseId = part.response.id;
+            // The model Vertex says it ran, when it names a version of its own.
+            if (part.response?.modelId && part.response.modelId !== model.id && part.response.modelId !== vertexModelId(model.id)) {
+              output.responseModel = part.response.modelId;
+            }
             break;
           case "finish":
             finished = true;
             finishReason = part.finishReason;
             rawFinishReason = part.rawFinishReason;
+            if (part.rawFinishReason) output.rawStopReason = part.rawFinishReason;
             output.stopReason = mapFinishReason(part.finishReason);
             updateUsage(output, part.totalUsage, model);
             break;
@@ -508,6 +589,8 @@ function streamPortkeyVertex(
       }
       if (output.stopReason === "error") throw new Error(finishErrorMessage(finishReason, rawFinishReason, finishDetails));
 
+      clearTimeout(idleTimer);
+      start();
       stream.push({
         type: "done",
         reason: output.stopReason as "stop" | "length" | "toolUse",
@@ -515,9 +598,10 @@ function streamPortkeyVertex(
       });
       stream.end();
     } catch (error) {
+      clearTimeout(idleTimer);
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
       if (timeout?.aborted && !options?.signal?.aborted) {
-        output.errorMessage = `portkey-vertex: the request timed out after ${options!.timeoutMs} ms`;
+        output.errorMessage = `portkey-vertex: the request timed out: nothing came for ${timeoutMs} ms`;
       } else if (output.stopReason === "error") {
         output.errorMessage = [
           refusal ?? formatError(error),

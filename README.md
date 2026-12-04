@@ -41,11 +41,11 @@ magpie plugin add github:yangwudong/magpie-portkey-vertex
 Sign in from the Providers page (or `magpie plugin login portkey-vertex`):
 
 1. **Base URL**: your Portkey gateway, ending in `/v1`. Leave it empty for `https://api.portkey.ai/v1`.
-2. **Provider slug**: the Vertex AI provider, written `@your-vertex-provider`.
+2. **Provider slug**: the Vertex AI provider, written with its `@`: `@your-vertex-provider`.
 3. **API key**: the account's Portkey key.
 4. **Account name** (optional). Left empty, the account is named by both ends of the key.
 
-When you sign in, the plugin reads the provider's GCP project and region from Portkey's control plane (`GET /v1/providers/{slug}`) with the same key. If that provider has no values, it uses the first Vertex provider the key can see that does. Only when nothing answers does the form ask for the two values, and it says why.
+When you sign in, the plugin reads the provider's GCP project and region from Portkey's control plane (`GET /v1/providers/{slug}`) with the same key. If that provider exists but has no values, it uses the first Vertex provider the key can see that does, and says which. A slug Portkey does not know borrows nothing. Only when nothing answers does the form ask for the two values, and it says why.
 
 ```sh
 magpie claude portkey-vertex/gemini-4-neon
@@ -67,7 +67,9 @@ Three switches apply to every account. A value saved in magpie's **Options** win
 - `models`: extra model ids, always listed.
 - `controlPlaneUrl`: a self-hosted Portkey control plane.
 
-Secrets are refused in this file.
+Secrets are refused in this file, in any spelling, and so are headers that are each account's own routing (`x-portkey-provider`, `x-portkey-account-*`). A field that looks like a misspelt switch (`logs`, `cacheTTL1h`) is named in magpie's log.
+
+A request's `timeoutMs` bounds silence: the wait for the reply, then each gap in the stream. A long answer that keeps streaming is not cut off.
 
 ## Models
 
@@ -88,6 +90,9 @@ The bundled `models.json` holds names, limits and prices (USD per million tokens
 | Gemini 3.7 Flash | `gemini-3.7-flash` | 1,048,576 | 65,536 |
 | Gemini 3.8 Flash | `gemini-3.8-flash` | 1,048,576 | 65,536 |
 | Gemini 4 Argon | `gemini-4-argon` | 1,048,576 | 65,536 |
+| Gemini 4 Carbon | `gemini-4-carbon` | 1,048,576 | 65,536 |
+| Gemini 4 Hydrogen | `gemini-4-hydrogen` | 1,048,576 | 65,536 |
+| Gemini 4 Neon | `gemini-4-neon` | 1,048,576 | 65,536 |
 | Claude Opus 5.5 | `anthropic.claude-opus-5-5` | 1,000,000 | 128,000 |
 | Claude Sonnet 5.5 | `anthropic.claude-sonnet-5-5` | 1,000,000 | 128,000 |
 | Claude Haiku 5.5 | `anthropic.claude-haiku-5-5` | 1,000,000 | 128,000 |
@@ -96,6 +101,12 @@ The bundled `models.json` holds names, limits and prices (USD per million tokens
 | Claude Opus 4.8 | `anthropic.claude-opus-4-8` | 1,000,000 | 128,000 |
 | Claude Opus 4.6 | `anthropic.claude-opus-4-6` | 1,000,000 | 128,000 |
 | Claude Sonnet 4.6 | `anthropic.claude-sonnet-4-6` | 1,000,000 | 128,000 |
+| Claude Fable 5 | `anthropic.claude-fable-5` | 1,000,000 | 128,000 |
+| Claude Fable 5.1 | `anthropic.claude-fable-5-1` | 1,000,000 | 128,000 |
+| Claude Fable 5.2 | `anthropic.claude-fable-5-2` | 1,000,000 | 128,000 |
+| Claude Haiku 4.5 (latest) | `anthropic.claude-haiku-4-5` | 200,000 | 64,000 |
+| Claude Opus 4.5 (latest) | `anthropic.claude-opus-4-5` | 200,000 | 64,000 |
+| Claude Opus 4.7 | `anthropic.claude-opus-4-7` | 1,000,000 | 128,000 |
 
 ## Development
 

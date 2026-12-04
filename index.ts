@@ -1,5 +1,6 @@
 // Portkey Vertex: Google Vertex AI's Gemini and Claude through a Portkey
 // gateway's passthrough route, as a pi provider. Each module holds one concern; this file only registers it.
+import { readFileSync } from "node:fs";
 import type { Api } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { formToCredentials, portkeyLoginForm } from "./src/account.ts";
@@ -14,8 +15,9 @@ export { createPortkeyStream, vertexBaseUrl } from "./src/stream.ts";
 
 const PROVIDER_ID = "portkey-vertex";
 const API_ID = "portkey-vertex-ai-sdk" as Api;
-// This package's own name, as its entry in magpie's plugins.json is titled.
-const PACKAGE_NAME = "@jack-yang/magpie-portkey-vertex";
+// This package's own name, as its entry in magpie's plugins.json is titled;
+// read from package.json, so the two cannot drift.
+const PACKAGE_NAME = (JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")) as { name: string }).name;
 
 // Every request goes to its own account's gateway, so the provider has no
 // endpoint of its own. pi still wants one to register with; this one is never

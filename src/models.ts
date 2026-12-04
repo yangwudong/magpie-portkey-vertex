@@ -59,16 +59,17 @@ type ChatModelConfig = Extract<ProviderModelConfig, { reasoning: unknown }>;
 function discoveredModelDefaults(id: string): Pick<ChatModelConfig, "reasoning" | "thinkingLevelMap" | "input" | "cost" | "contextWindow" | "maxTokens"> {
   const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   if (familyOf(id) === "claude") {
-    const version = /^claude-[a-z]+-(\d+)(?:-(\d))?(?=$|[@-])/.exec(vertexModelId(id));
-    const generation = Number(version?.[1] ?? 0) + Number(version?.[2] ?? 0) / 10;
-    if (generation >= 4.6) {
+    const { family, major, minor } = claudeVersion(vertexModelId(id));
+    const atLeast = (m: number, n: number) => major > m || (major === m && minor >= n);
+    if (atLeast(4, 6)) {
       return {
         reasoning: true,
-        thinkingLevelMap: { xhigh: "xhigh", max: "max", ...(generation >= 5.5 ? { off: null } : {}) },
+        // Opus and Sonnet 5.5 and later always think; Haiku can stop.
+        thinkingLevelMap: { xhigh: "xhigh", max: "max", ...(atLeast(5, 5) && family !== "haiku" ? { off: null } : {}) },
         input: ["text", "image"], cost, contextWindow: 1_000_000, maxTokens: 128_000,
       };
     }
-    return { reasoning: generation >= 3.7, input: ["text", "image"], cost, contextWindow: 200_000, maxTokens: generation >= 4 ? 64_000 : 8192 };
+    return { reasoning: atLeast(3, 7), input: ["text", "image"], cost, contextWindow: 200_000, maxTokens: atLeast(4, 0) ? 64_000 : 8192 };
   }
   const version = /^gemini-(\d+)(?:\.(\d+))?/.exec(id);
   const major = Number(version?.[1] ?? 0);
@@ -77,6 +78,18 @@ function discoveredModelDefaults(id: string): Pick<ChatModelConfig, "reasoning" 
     return { reasoning: true, input: ["text", "image"], cost, contextWindow: 1_048_576, maxTokens: 65_536 };
   }
   return { reasoning: false, input: ["text", "image"], cost, contextWindow: 1_048_576, maxTokens: 8192 };
+}
+
+// A Claude id's family and version, in either of Anthropic's namings:
+// claude-{family}-{major}[-{minor}] (claude-opus-4-6, claude-sonnet-4@2025…)
+// or the older claude-{major}[-{minor}]-{family} (claude-3-7-sonnet@2025…).
+// A minor version may have two digits; a date suffix is no minor.
+function claudeVersion(id: string): { family: string; major: number; minor: number } {
+  const newer = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?=$|[@-])/.exec(id);
+  if (newer) return { family: newer[1], major: Number(newer[2]), minor: Number(newer[3] ?? 0) };
+  const older = /^claude-(\d+)(?:-(\d{1,2}))?-([a-z]+)(?=$|[@-])/.exec(id);
+  if (older) return { family: older[3], major: Number(older[1]), minor: Number(older[2] ?? 0) };
+  return { family: "", major: 0, minor: 0 };
 }
 
 // What can hold a conversation through this provider: Gemini's chat models
@@ -94,6 +107,8 @@ export function isChatModel(id: string): boolean {
 // Requests take the id without either, with Claude's `anthropic.` kept: that
 // is how the catalog names it, and the request strips it (vertexModelId).
 function bareId(id: string): string {
+  const anthropic = /(?:^|\/)publishers\/anthropic\/models\/([^/]+)$/.exec(id);
+  if (anthropic) return `anthropic.${anthropic[1]}`;
   return id.replace(/^.*\//, "").replace(/^google\./, "");
 }
 
@@ -130,14 +145,20 @@ export async function discoverGatewayModels(
     signal: context.signal,
   });
   if (!res.ok) {
-    if (res.status === 404) return catalog();
-    if (res.status === 403 || res.status === 401 || res.status === 400 || res.status === 446) {
+    // Every path reads or lets go of the body, so the connection is freed.
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {});
+      return catalog();
+    }
+    if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 412 || res.status === 446) {
       const text = await res.text();
       const refusal = readGatewayRefusal(res.status, text);
       if (refusal.kind !== "unknown") {
         log(`portkey-vertex: ${modelListRefusal(res.status, text)}`);
         return catalog();
       }
+    } else {
+      await res.body?.cancel().catch(() => {});
     }
     throw new Error(`portkey-vertex: GET ${base}/models answered ${res.status}`);
   }
@@ -151,11 +172,12 @@ export async function discoverGatewayModels(
   } catch {
     body = undefined;
   }
-  const entries = Array.isArray((body as { data?: unknown } | null)?.data)
+  const list = Array.isArray((body as { data?: unknown } | null)?.data)
     ? (body as { data: unknown[] }).data
     : Array.isArray(body)
       ? body
-      : [];
+      : undefined;
+  const entries = list ?? [];
   const listed: string[] = [];
   for (const entry of entries as Array<string | { id?: unknown; slug?: unknown }>) {
     const raw = typeof entry === "string" ? entry : typeof entry?.slug === "string" ? entry.slug : typeof entry?.id === "string" ? entry.id : undefined;
@@ -163,7 +185,11 @@ export async function discoverGatewayModels(
     if (id && isChatModel(id) && !listed.includes(id)) listed.push(id);
   }
   if (!listed.length) {
-    log(`portkey-vertex: ${entries.length ? "the provider allows no chat model this plugin can serve" : modelListRefusal(res.status, text)}; the built-in catalog stays`);
+    log(`portkey-vertex: ${
+      !list ? modelListRefusal(res.status, text)
+        : entries.length ? "the provider allows no chat model this plugin can serve; the built-in catalog stays"
+          : "the provider listed no models; the built-in catalog stays"
+    }`);
     return catalog();
   }
 

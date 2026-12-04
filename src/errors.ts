@@ -63,6 +63,7 @@ export function finishErrorMessage(reason: FinishReason | undefined, raw: string
 //   off request logging.
 export type GatewayRefusal =
   | { kind: "gcp"; status: string; permission?: string; disabled: boolean; code: number }
+  | { kind: "anthropic"; type: string; status: number; quoted: string }
   | { kind: "portkey"; status: number; quoted: string }
   | { kind: "blocked"; code: string; quoted: string }
   | { kind: "guardrail"; debug: boolean; quoted: string }
@@ -80,12 +81,19 @@ export function readGatewayRefusal(status: number, body: unknown): GatewayRefusa
     ? (object as { error?: { message?: unknown; code?: unknown; status?: unknown } }).error
     : undefined;
   const said = typeof error?.message === "string" ? error.message : typeof (object as { message?: unknown })?.message === "string" ? (object as { message: string }).message : text;
-  const quoted = said.replace(/\s+/g, " ").trim().slice(0, 300).replace(/[.。]+$/, "");
+  const quoted = redact(said).replace(/\s+/g, " ").trim().slice(0, 300).replace(/[.。]+$/, "");
   // Google's refusals of the credentials behind the Portkey provider.
   if (typeof error?.status === "string" && /^(PERMISSION_DENIED|UNAUTHENTICATED)$/.test(error.status)) {
     const permission = /Permission '([a-zA-Z0-9._-]+)' denied/.exec(said)?.[1];
     const disabled = /SERVICE_DISABLED|has not been used in project|is disabled/i.test(text);
     return { kind: "gcp", status: error.status, permission, disabled, code: status };
+  }
+  // Claude on Vertex answers in Anthropic's shape ({type: "error", error:
+  // {type, message}}): a refusal of the credentials behind the provider, not
+  // of the Portkey key.
+  const anthropicType = (object as { type?: unknown } | undefined)?.type === "error" ? (error as { type?: unknown } | undefined)?.type : undefined;
+  if (anthropicType === "authentication_error" || anthropicType === "permission_error") {
+    return { kind: "anthropic", type: anthropicType, status, quoted };
   }
   if (status === 400 && typeof error?.code === "string" && /^inline_[a-z_]+_blocked$/.test(error.code)) {
     return { kind: "blocked", code: error.code, quoted };
@@ -115,6 +123,8 @@ function blockedAdvice(code: string): string {
 
 function refusalLine(refusal: GatewayRefusal): string {
   switch (refusal.kind) {
+    case "anthropic":
+      return `Vertex AI refused the credentials behind this Portkey provider for Claude: ${refusal.type} (HTTP ${refusal.status})${quote(refusal.quoted)}`;
     case "gcp":
       if (refusal.disabled) return `Google Cloud refused the request: the Vertex AI API is not enabled for the project behind this Portkey provider (HTTP ${refusal.code})`;
       if (refusal.permission) return `Google Cloud denied ${refusal.permission} to the credentials behind this Portkey provider (HTTP ${refusal.code})`;
@@ -157,7 +167,9 @@ export function modelListRefusal(status: number, body: unknown): string {
   if (refusal.kind === "guardrail") return `${refusalLine(refusal)}. The built-in catalog stays. ${guardrailAdvice(refusal)}`;
   const advice = refusal.kind === "gcp"
     ? `${gcpAdvice(refusal, "or list the models by hand in config.json")}`
-    : refusal.status === 412
+    : refusal.kind === "anthropic"
+      ? "Check the service account saved on the Portkey Vertex AI provider."
+      : refusal.status === 412
       ? "Raise or wait for the budget of this API key or provider."
       : "Check that the API key may list models (the completions.write scope) and that the provider slug belongs to the key's workspace.";
   return `${refusalLine(refusal)}. Chat may be unaffected; the built-in catalog stays. ${advice}`;
@@ -170,12 +182,27 @@ export function requestRefusal(status: number, body: unknown): string | undefine
   if (refusal.kind === "unknown") return undefined;
   if (refusal.kind === "blocked") return `${refusalLine(refusal)}. ${blockedAdvice(refusal.code)}`;
   if (refusal.kind === "guardrail") return `${refusalLine(refusal)}. ${guardrailAdvice(refusal)}`;
+  if (refusal.kind === "anthropic") {
+    return `${refusalLine(refusal)}. Check that the service account saved on the Portkey Vertex AI provider may use Claude on Vertex (the Vertex AI User role) and that the model is enabled in Model Garden.`;
+  }
   const advice = refusal.kind === "gcp"
     ? gcpAdvice(refusal, "in the project and location this account names")
     : refusal.status === 412
       ? "Raise or wait for the budget of this API key or provider."
       : "Check the API key's scopes and that the provider slug belongs to the key's workspace.";
   return `${refusalLine(refusal)}. ${advice}`;
+}
+
+// What of a body may be shown: the GCP project in Google's resource names is
+// left out (an error message gets copied into chats), and so is all but the
+// start of a long one, such as a proxy's HTML error page.
+const BODY_SHOWN = 500;
+export function redact(text: string): string {
+  return text.replace(/projects\/[^/\s"'`)]+/g, "projects/<project>");
+}
+function shortBody(text: string): string {
+  const flat = redact(text).replace(/\s+/g, " ").trim();
+  return flat.length > BODY_SHOWN ? `${flat.slice(0, BODY_SHOWN)}… (${flat.length - BODY_SHOWN} more characters)` : flat;
 }
 
 export function formatError(error: unknown): string {
@@ -189,12 +216,12 @@ export function formatError(error: unknown): string {
         : apiError.responseBody === undefined
           ? undefined
           : JSON.stringify(apiError.responseBody);
-    const message = apiError.message || "API request failed";
+    const message = redact(apiError.message || "API request failed");
     const type = typeof apiError.type === "string" && !message.startsWith(apiError.type) ? apiError.type : undefined;
     return [
       type ? `Vertex ${type}: ${message}` : message,
       apiError.statusCode ? `(HTTP ${apiError.statusCode})` : undefined,
-      responseBody,
+      responseBody ? shortBody(responseBody) : undefined,
     ]
       .filter(Boolean)
       .join(" ");

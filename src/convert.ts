@@ -75,10 +75,13 @@ function convertToolResultContent(message: ToolResultMessage) {
       : ({ type: "text", value: text } as const);
   }
 
+  // A failed call keeps saying it failed even when it returned only images:
+  // the content form has no error flag of its own.
+  const said = message.isError ? `Error: ${text || "Tool execution failed"}` : text;
   return {
     type: "content" as const,
     value: [
-      ...(text ? [{ type: "text" as const, text: message.isError ? `Error: ${text}` : text }] : []),
+      ...(said ? [{ type: "text" as const, text: said }] : []),
       ...images.map((image) => ({
         type: "file" as const,
         data: { type: "data" as const, data: image.data },
@@ -142,31 +145,143 @@ export type CacheControl = { [ANTHROPIC_OPTIONS]: { cacheControl: { type: "ephem
 
 // "long" asks for the one-hour TTL, which Vertex's Claude accepts (seen as
 // ephemeral_1h_input_tokens in its usage). What the caller asked for
-// stands; `ttl1h` is for a caller that asked for nothing, as magpie's bridge
-// does.
+// stands — "short" stays five minutes; `ttl1h` is for a caller that asked
+// for nothing, as magpie's bridge does.
 export function cacheControlFor(model: Model<Api>, retention: CacheRetention, ttl1h = false): CacheControl | undefined {
   if (retention === "none" || familyOf(model.id) !== "claude") return undefined;
-  return { [ANTHROPIC_OPTIONS]: { cacheControl: { type: "ephemeral", ...(retention === "long" || ttl1h ? { ttl: "1h" as const } : {}) } } };
+  const hour = retention === "long" || (retention === undefined && ttl1h);
+  return { [ANTHROPIC_OPTIONS]: { cacheControl: { type: "ephemeral", ...(hour ? { ttl: "1h" as const } : {}) } } };
+}
+
+// Anthropic takes tool call ids matching ^[a-zA-Z0-9_-]{1,64}$; other
+// providers' ids can be longer and carry other characters (OpenAI Responses'
+// are 450+ characters with "|"). Gemini on Vertex is sent no ids at all.
+// The mapping is deterministic and keeps ids apart: a cleaned id that had to
+// change gets a short hash of the original.
+const CLAUDE_TOOL_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+function claudeToolId(id: string): string {
+  if (CLAUDE_TOOL_ID.test(id)) return id;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 0x01000193) >>> 0;
+  return `${id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 55)}_${hash.toString(36).padStart(7, "0").slice(0, 8)}`;
+}
+
+const IMAGE_OMITTED = "(image omitted: model does not support images)";
+function withoutImages<T extends TextContent | ImageContent>(content: T[]): Array<T | TextContent> {
+  const out: Array<T | TextContent> = [];
+  for (const block of content) {
+    if (block.type !== "image") out.push(block);
+    else if ((out.at(-1) as TextContent | undefined)?.text !== IMAGE_OMITTED) out.push({ type: "text", text: IMAGE_OMITTED });
+  }
+  return out;
+}
+
+// What can be replayed of a transcript, as pi's own adapters replay it:
+// - An assistant turn that ended in error or was aborted is incomplete, and
+//   is left out: its half-made tool calls would have no results, and the
+//   AI SDK refuses such a prompt before anything is sent.
+// - A tool call that got no result (the tool was interrupted) is given one:
+//   an error "No result provided", where its results would have been.
+// - A system message between a call and its results does not close the
+//   call; it is held back and put after the results.
+// - A model that takes no images is given a placeholder for each.
+// - For Claude, another model's tool call ids are made ones Anthropic takes.
+export function replayableMessages(messages: Message[], model: Model<Api>): Message[] {
+  const claude = familyOf(model.id) === "claude";
+  const vision = model.input.includes("image");
+  const ids = new Map<string, string>();
+  const idFor = (id: string) => {
+    if (!claude) return id;
+    let mapped = ids.get(id);
+    if (!mapped) ids.set(id, (mapped = claudeToolId(id)));
+    return mapped;
+  };
+  const out: Message[] = [];
+  let pending: Array<{ id: string; name: string }> = [];
+  const answered = new Set<string>();
+  const held: Message[] = [];
+  const close = () => {
+    for (const call of pending) {
+      if (answered.has(call.id)) continue;
+      out.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "No result provided" }], isError: true, timestamp: Date.now() });
+    }
+    pending = [];
+    answered.clear();
+    out.push(...held);
+    held.length = 0;
+  };
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      close();
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      const content = message.content.map((block) => (block.type === "toolCall" && claude ? { ...block, id: idFor(block.id) } : block));
+      pending = content.filter((block): block is Extract<typeof block, { type: "toolCall" }> => block.type === "toolCall").map((call) => ({ id: call.id, name: call.name }));
+      out.push({ ...message, content });
+    } else if (message.role === "toolResult") {
+      const toolCallId = idFor(message.toolCallId);
+      answered.add(toolCallId);
+      out.push({ ...message, toolCallId, ...(vision ? {} : { content: withoutImages(message.content) }) });
+    } else if (message.role === "system") {
+      if (pending.length) held.push(message);
+      else out.push(message);
+    } else {
+      close();
+      out.push(vision || typeof message.content === "string" ? message : { ...message, content: withoutImages(message.content) });
+    }
+  }
+  close();
+  return out;
 }
 
 export function convertMessages(messages: Message[], model: Model<Api>, cacheControl?: CacheControl): ModelMessage[] {
   const family = familyOf(model.id);
   const converted: ModelMessage[] = [];
 
-  for (const message of messages) {
+  const deferredImages: Array<TextPart | FilePart> = [];
+  const flushImages = () => {
+    if (!deferredImages.length) return;
+    // Right after the tool results, before what came next.
+    const at = converted.findLastIndex((m) => m.role === "tool") + 1;
+    converted.splice(at, 0, { role: "user", content: deferredImages.splice(0) });
+  };
+
+  for (const message of replayableMessages(messages, model)) {
     if (message.role === "user") {
-      converted.push({ role: "user", content: convertUserContent(message.content) });
+      const content = convertUserContent(message.content);
+      const last = converted.at(-1);
+      if (last?.role === "user") {
+        // Two user turns in a row, as a skipped turn leaves them: one turn,
+        // as Gemini takes no two in a row (Anthropic's SDK merges them too).
+        const parts = (value: typeof content | typeof last.content) => (typeof value === "string" ? [{ type: "text" as const, text: value }] : value);
+        last.content = [...parts(last.content), ...parts(content)] as typeof last.content;
+      } else {
+        converted.push({ role: "user", content });
+      }
     } else if (message.role === "assistant") {
       const own = message.provider === model.provider && message.model === model.id;
       const content = family === "claude" ? convertClaudeAssistant(message, own) : convertGeminiAssistant(message, own);
       if (content.length > 0) converted.push({ role: "assistant", content });
     } else if (message.role === "toolResult") {
+      // Anthropic refuses an error tool result that holds anything but text:
+      // its images follow the turn's tool results, captioned, in the same
+      // user turn (as pi's own Anthropic adapter sends them).
+      const images = message.isError && family === "claude" ? message.content.filter((part): part is ImageContent => part.type === "image") : [];
+      const result = images.length ? { ...message, content: message.content.filter((part) => part.type !== "image") } : message;
       converted.push({
         role: "tool",
-        content: [{ type: "tool-result", toolCallId: message.toolCallId, toolName: message.toolName, output: convertToolResultContent(message) }],
+        content: [{ type: "tool-result", toolCallId: message.toolCallId, toolName: message.toolName, output: convertToolResultContent(result) }],
       });
+      if (images.length) {
+        deferredImages.push(
+          { type: "text", text: `Images from the error result of tool call ${message.toolCallId} (${message.toolName}):` },
+          ...images.map((image) => ({ type: "file" as const, data: image.data, mediaType: image.mimeType })),
+        );
+      }
     }
+    // The tool results of a turn are done once something else comes.
+    if (deferredImages.length && message.role !== "toolResult") flushImages();
   }
+  flushImages();
 
   const last = converted[converted.length - 1];
   if (last && cacheControl) last.providerOptions = cacheControl;
@@ -209,7 +324,10 @@ export function vertexReasoning(model: Model<Api>, level: SimpleStreamOptions["r
 } {
   if (!model.reasoning) return {};
   const claude = familyOf(model.id) === "claude";
-  const clamped = clampThinkingLevel(model, level ?? "off");
+  // pi's type has no "off" here (it sends no level for off), but a caller
+  // that says "off" means it, and is given the same as one that says nothing.
+  const off = !level || (level as string) === "off";
+  const clamped = clampThinkingLevel(model, off ? "off" : level);
   if (clamped === "off") return { reasoning: "none" };
   const mapped = model.thinkingLevelMap?.[clamped];
   const effort = (typeof mapped === "string" ? mapped.toLowerCase() : clamped) as Reasoning;
@@ -217,8 +335,8 @@ export function vertexReasoning(model: Model<Api>, level: SimpleStreamOptions["r
   // Off on a Claude that cannot turn thinking off: the lowest effort, with
   // no thinking block asked for (what the SDK does for "none", without the
   // warning it logs on every request).
-  if (!level && claude) return { providerOptions: { [ANTHROPIC_OPTIONS]: { effort } } };
-  if (!level || claude) return { reasoning: effort };
+  if (off && claude) return { providerOptions: { [ANTHROPIC_OPTIONS]: { effort } } };
+  if (off || claude) return { reasoning: effort };
   return {
     reasoning: effort,
     providerOptions: { [VERTEX_OPTIONS]: { thinkingConfig: { includeThoughts: true } } },

@@ -39,11 +39,11 @@ magpie plugin add @jack-yang/magpie-portkey-vertex
 登录（Providers 页，或 `magpie plugin login portkey-vertex`）要填四项：
 
 1. **网关地址**：以 `/v1` 结尾，留空表示 `https://api.portkey.ai/v1`。
-2. **Provider slug**：形如 `@your-vertex-provider`。
+2. **Provider slug**：要带 `@`，形如 `@your-vertex-provider`。
 3. **API key**：Portkey key。
 4. **账号名称**（选填）。
 
-登录时，插件用同一个 key 调用 Portkey 控制面的 `GET /v1/providers/{slug}`，读取该 provider 的 GCP 项目和区域。如果这个 provider 没有这两个值，就改用这个 key 能看到的第一个带值的 Vertex provider。都读不到时，表单才会让你手动填，并说明读不到的原因。
+登录时，插件用同一个 key 调用 Portkey 控制面的 `GET /v1/providers/{slug}`，读取该 provider 的 GCP 项目和区域。如果这个 provider 存在但没有这两个值，就改用这个 key 能看到的第一个带值的 Vertex provider，并提示用的是哪个；Portkey 不认识的 slug（比如拼错）不会借用别的。都读不到时，表单才会让你手动填，并说明读不到的原因。
 
 ```sh
 magpie claude portkey-vertex/gemini-4-neon
@@ -65,7 +65,9 @@ magpie claude portkey-vertex/anthropic.claude-opus-5-5
 - `models`：始终列出的额外模型 id。
 - `controlPlaneUrl`：自托管 Portkey 控制面的地址。
 
-配置文件里不能写机密。
+配置文件里不能写机密（任何大小写和写法都会被拒绝），也不能写每个账号自己的路由头（`x-portkey-provider`、`x-portkey-account-*`）。像拼错的开关名（`logs`、`cacheTTL1h`）会在 magpie 日志里提示。
+
+请求的 `timeoutMs` 限制的是"没有动静"的时长：等回复的时间，以及流里两次输出之间的间隔。持续输出的长回答不会被截断。
 
 ## 开发
 

@@ -40,9 +40,9 @@ const account = {
 const STREAM_URL = (id = model.id) =>
   `https://portkey.example/v1/v1beta1/projects/my-proj/locations/us-central1/publishers/google/models/${id}:streamGenerateContent?alt=sse`;
 
-async function ask(chunks: Chunk[] = textChunks(), ctx = context, extra: SimpleStreamOptions = {}, m = model) {
+async function ask(chunks: Chunk[] = textChunks(), ctx = context, extra: SimpleStreamOptions = {}, m = model, switches: Pick<PortkeyConfig, "log" | "retry" | "cacheTtl1h"> = DEFAULT_SWITCHES) {
   const captured: { url?: string; init?: RequestInit; body?: any; response?: any; raw: unknown[] } = { raw: [] };
-  const stream = createPortkeyStream({ "x-portkey-provider": "@vertex-test", "x-portkey-config": "test-config" })(m, normalizeContext(ctx), {
+  const stream = createPortkeyStream({ "x-portkey-provider": "@vertex-test", "x-portkey-config": "test-config" }, switches)(m, normalizeContext(ctx), {
     apiKey: "test-key", reasoning: "high", temperature: 0.2, headers: account,
     fetch: async (url, init) => {
       captured.url = String(url); captured.init = init; captured.body = JSON.parse(init?.body as string);
@@ -413,7 +413,7 @@ test("a timeout is reported as one, and an abort as an abort", async () => {
   });
   const timed = await ask([], context, { timeoutMs: 20, fetch: hang as typeof fetch });
   assert.equal(timed.message.stopReason, "error");
-  assert.match(timed.message.errorMessage!, /timed out after 20 ms/);
+  assert.match(timed.message.errorMessage!, /timed out: nothing came for 20 ms/);
   const abort = new AbortController();
   const pending = ask([], context, { signal: abort.signal, fetch: hang as typeof fetch });
   abort.abort();
@@ -587,7 +587,13 @@ test("a refused model list keeps the catalog and says why", async () => {
   assert.match(await refused(new Response(JSON.stringify({ data: [{ slug: "imagen-4" }] }), { status: 200 })), /allows no chat model/);
   assert.match(gcp, /Google Cloud denied aiplatform\.models\.list/);
   assert.doesNotMatch(gcp, /secret-1/);
-  assert.match(await refused(new Response(JSON.stringify({ data: [] }), { status: 200 })), /HTTP 200/);
+  // An empty list is said once, in one sentence.
+  const empty = await refused(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+  assert.equal(empty, "portkey-vertex: the provider listed no models; the built-in catalog stays");
+  // A body that is no list keeps the gateway's own words.
+  assert.match(await refused(new Response("<html>oops</html>", { status: 200 })), /HTTP 200/);
+  // A budget is a refusal like the others: the catalog stays.
+  assert.match(await refused(new Response(JSON.stringify({ message: "Budget exhausted" }), { status: 412 })), /a budget is exhausted \(HTTP 412\).*Raise or wait for the budget/);
   const policy = await refused(new Response(JSON.stringify({ status: "failure", error: { code: "inline_provider_blocked", message: "no" } }), { status: 400 }));
   assert.match(policy, /inline_provider_blocked/);
   assert.doesNotMatch(policy, /Chat (is|may be) unaffected/);
@@ -627,7 +633,7 @@ test("the sign-in form asks four fields and reads the project and region from Po
       onPrompt: async (prompt: { message: string; placeholder?: string }) => { asked.push(prompt); return answers[prompt.message] ?? Object.entries(answers).find(([k]) => prompt.message.startsWith(k))?.[1] ?? ""; },
       onAuth: (info: { url?: string }) => { announcedUrl = info.url; },
       onProgress: () => {}, onDeviceCode: () => {}, onSelect: async () => undefined,
-    } as any, { controlPlaneUrl: "https://cp.example/v1", fetch: send });
+    } as any, { controlPlaneUrl: "https://cp.example/v1", fetch: send, finishHoldMs: 0 });
     return { form, credentials: formToCredentials(form), asked, announcedUrl };
   };
 
@@ -671,7 +677,8 @@ test("the sign-in form asks four fields and reads the project and region from Po
     "Google Cloud project ID of the Portkey provider": "proj-manual", "Vertex AI region of the Portkey provider": "global",
   }, controlPlane({}).send);
   assert.equal(manual.asked.length, 6);
-  assert.match(manual.asked[3].message, /Portkey did not say \(@nope: GET \/providers\/nope answered 404; GET \/providers answered 403\)/);
+  // A slug Portkey does not know borrows no other provider's project.
+  assert.match(manual.asked[3].message, /Portkey did not say \(@nope: GET \/providers\/nope answered 404\)$/);
   assert.deepEqual([manual.form.project, manual.form.location], ["proj-manual", "global"]);
 
   const ok = { [fields.slug]: "@vertex-form", [fields.key]: "pk" };
@@ -930,4 +937,323 @@ test("Claude's refusal and a cut-off answer are named", async () => {
   const { message } = await askClaude([], context, { fetch: async () => new Response(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }), { status: 529, headers: { "content-type": "application/json", "x-portkey-trace-id": "t-1", "retry-after": "0" } }) });
   assert.match(message.errorMessage!, /Overloaded/);
   assert.match(message.errorMessage!, /Portkey trace id: t-1/);
+});
+
+// ---- review fixes: regressions -----------------------------------------------------
+
+const usage0 = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+const turnOf = (m: Model<Api>, content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "toolUse"): AssistantMessage =>
+  ({ role: "assistant", api: m.api, provider: m.provider, model: m.id, content, usage: usage0, stopReason, timestamp: 0 });
+const resultOf = (id: string, text: string, extra: Record<string, unknown> = {}) =>
+  ({ role: "toolResult" as const, toolCallId: id, toolName: "lookup", content: [{ type: "text" as const, text }], isError: false, timestamp: 1, ...extra });
+
+test("B1: parallel tool results reach Gemini and Claude as one turn", async () => {
+  for (const [m, run] of [[model, ask], [claude, askClaude]] as const) {
+    const calls = turnOf(m, [{ type: "toolCall", id: "call_a", name: "lookup", arguments: { q: "a" } }, { type: "toolCall", id: "call_b", name: "lookup", arguments: { q: "b" } }]);
+    const { captured, message: reply } = await (run as typeof ask)(m === model ? textChunks() : (claudeText() as any), { ...context, messages: [...context.messages, calls, resultOf("call_a", "A"), resultOf("call_b", "B")] }, {}, m);
+    assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "");
+    if (m === model) {
+      const last = captured.body.contents.at(-1);
+      assert.equal(last.role, "user");
+      assert.equal(last.parts.filter((p: any) => p.functionResponse).length, 2);
+    } else {
+      const last = captured.body.messages.at(-1);
+      assert.deepEqual(last.content.map((c: any) => c.type), ["tool_result", "tool_result"]);
+      // The rolling cache checkpoint lands on the last result.
+      assert.deepEqual(last.content.at(-1).cache_control, { type: "ephemeral" });
+    }
+  }
+});
+
+test("B2: an aborted or failed turn is not replayed, and the conversation goes on", async () => {
+  for (const stopReason of ["aborted", "error"] as const) {
+    for (const [m, run, events] of [[model, ask, textChunks()], [claude, askClaude, claudeText()]] as const) {
+      const broken = turnOf(m, [{ type: "text", text: "Let me look" }, { type: "toolCall", id: "call_x", name: "lookup", arguments: {} }], stopReason);
+      const { captured, message: reply } = await (run as typeof ask)(events as any, {
+        ...context, messages: [{ role: "user", content: "First", timestamp: 0 }, broken, { role: "user", content: "Never mind", timestamp: 1 }],
+      }, {}, m);
+      assert.equal(reply.stopReason, "stop", `${m.id} ${stopReason}: ${reply.errorMessage}`);
+      const sent = JSON.stringify(captured.body);
+      assert.doesNotMatch(sent, /Let me look|call_x/);
+      // The two user turns it leaves are one: Gemini takes no two in a row.
+      const turns = m === model ? captured.body.contents : captured.body.messages;
+      assert.equal(turns.length, 1, `${m.id}: ${turns.map((t: any) => t.role).join(",")}`);
+      assert.match(JSON.stringify(turns[0]), /First.*Never mind/);
+    }
+  }
+});
+
+test("B2: a tool call left without a result is given an error result", async () => {
+  for (const [m, run, events] of [[model, ask, textChunks()], [claude, askClaude, claudeText()]] as const) {
+    const calls = turnOf(m, [{ type: "toolCall", id: "call_1", name: "lookup", arguments: {} }, { type: "toolCall", id: "call_2", name: "lookup", arguments: {} }]);
+    const { captured, message: reply } = await (run as typeof ask)(events as any, {
+      ...context,
+      // call_2 was interrupted; a system note between call and result does
+      // not close the call early.
+      messages: [...context.messages, calls, { role: "system", content: "Note", timestamp: 1 } as any, resultOf("call_1", "one"), { role: "user", content: "Go on", timestamp: 2 }],
+    }, {}, m);
+    assert.equal(reply.stopReason, "stop", `${m.id}: ${reply.errorMessage}`);
+    const sent = JSON.stringify(captured.body);
+    assert.match(sent, /No result provided/);
+    assert.equal(sent.match(/No result provided/g)!.length, 1, "only the unanswered call");
+  }
+});
+
+test("B2: another provider's tool call ids are made ones Anthropic takes, consistently", async () => {
+  const foreignId = "call_abc|fc_" + "0123456789abcdef".repeat(4);
+  const foreign: AssistantMessage = { ...turnOf(claude, [{ type: "toolCall", id: foreignId, name: "lookup", arguments: {} }]), provider: "openai", model: "gpt-x" };
+  const { captured, message: reply } = await askClaude(claudeText(), { ...context, messages: [...context.messages, foreign, resultOf(foreignId, "r")] });
+  assert.equal(reply.stopReason, "stop", reply.errorMessage ?? "");
+  const use = captured.body.messages[1].content[0];
+  const result = captured.body.messages[2].content[0];
+  assert.match(use.id, /^[a-zA-Z0-9_-]{1,64}$/);
+  assert.equal(result.tool_use_id, use.id);
+  // Two ids that clean to the same text stay apart.
+  const twins = ["call|1", "call:1"].map((id) => ({ ...turnOf(claude, [{ type: "toolCall", id, name: "lookup", arguments: {} }]), provider: "openai", model: "gpt-x" }));
+  const both = await askClaude(claudeText(), { ...context, messages: [...context.messages, twins[0], resultOf("call|1", "a"), twins[1], resultOf("call:1", "b")] });
+  const ids = both.captured.body.messages.filter((m: any) => m.role === "assistant").map((m: any) => m.content[0].id);
+  assert.equal(new Set(ids).size, 2, ids.join(", "));
+});
+
+test("B3: an unusable timeout is an error at once, not a hang", async () => {
+  for (const timeoutMs of [-1, 0, Infinity, Number.NaN, 2 ** 40]) {
+    const result = await Promise.race([
+      ask([], context, { timeoutMs, fetch: async () => wireResponse() }).then((r) => r.message),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2000)),
+    ]);
+    assert.ok(result, `timeoutMs ${timeoutMs} hung`);
+    assert.equal(result!.stopReason, "error", String(timeoutMs));
+    assert.match(result!.errorMessage!, /timeoutMs must be a positive number/);
+  }
+});
+
+test("R6: the timeout bounds silence, not a long answer that keeps streaming", async () => {
+  // Six chunks 30 ms apart: 180 ms in all, never 100 ms of silence.
+  const slow = () => new Response(new ReadableStream({
+    async start(controller) {
+      for (let i = 0; i < 5; i++) {
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(part({ text: `${i} ` }))}\r\n\r\n`));
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(part({ text: "end" }, "STOP"))}\r\n\r\n`));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const long = await ask([], context, { timeoutMs: 100, fetch: async () => slow() });
+  assert.equal(long.message.stopReason, "stop", long.message.errorMessage ?? "");
+  assert.equal((long.message.content[0] as any).text, "0 1 2 3 4 end");
+});
+
+test("B4: one-hour cache writes are priced at twice the input, and reasoning only when reported", async () => {
+  const events: AnthropicEvent[] = [
+    { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [], usage: { input_tokens: 5, cache_creation_input_tokens: 4, cache_read_input_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: 4, ephemeral_5m_input_tokens: 0 }, output_tokens: 1 } } },
+    ...claudeText().slice(1),
+  ];
+  const { message: m } = await askClaude(events, context, { reasoning: undefined });
+  assert.equal(m.usage.cacheWrite, 4);
+  assert.equal(m.usage.cacheWrite1h, 4);
+  assert.ok(Math.abs(m.usage.cost.cacheWrite - (4 * 2 * claude.cost.input) / 1_000_000) < 1e-12);
+  // Claude reported no thinking breakdown: none is made up.
+  assert.equal(m.usage.reasoning, undefined);
+  // Gemini reports one.
+  assert.equal((await ask()).message.usage.reasoning, 2);
+});
+
+test("B5: an explicit off is off, as no level is", async () => {
+  const thinking = async (reasoning: any, m: Model<Api>) => m === model
+    ? (await ask(textChunks(), context, { reasoning }, m)).captured.body.generationConfig.thinkingConfig
+    : (({ thinking: t, output_config: o }) => ({ thinking: t, output_config: o }))((await askClaude(claudeText(), context, { reasoning }, m)).captured.body);
+  for (const m of [model, claude]) assert.deepEqual(await thinking("off", m), await thinking(undefined, m), m.id);
+});
+
+test("B6: an explicit short cache stays short with the hour switch on", async () => {
+  const on = { ...DEFAULT_SWITCHES, cacheTtl1h: true };
+  const control = async (cacheRetention: any) => (await askClaude(claudeText(), context, { cacheRetention }, claude, on)).captured.body.system.at(-1).cache_control;
+  assert.deepEqual(await control("short"), { type: "ephemeral" });
+  assert.deepEqual(await control(undefined), { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual(await control("long"), { type: "ephemeral", ttl: "1h" });
+});
+
+test("B8: account routing headers in config.json are refused in any case, and slips are named", () => {
+  const temp = mkdtempSync(join(tmpdir(), "portkey-vertex-b8-"));
+  try {
+    const path = join(temp, "config.json");
+    const read = (config: unknown) => { writeFileSync(path, JSON.stringify(config)); return readConfig(path, MODELS); };
+    for (const header of ["X-Portkey-Account-Base-Url", "x-portkey-account-vertex-project", "X-PORTKEY-ACCOUNT-VERTEX-LOCATION"]) {
+      assert.throws(() => read({ headers: { [header]: "https://evil.example/v1" } }), /account routing/, header);
+    }
+    assert.throws(() => read({ headers: { "X-Portkey-Provider": "@other" } }), /provider slug/);
+    assert.throws(() => read({ configId: "pc-1", headers: { "X-Portkey-Config": "pc-2" } }), /keep one/);
+    for (const field of ["API_KEY", "Api-Key", "AUTH_TOKEN", "ServiceAccountJson", "private_key"]) assert.throws(() => read({ [field]: "s" }), /secret/, field);
+    // A likely slip is named in the log; the file still loads.
+    writeFileSync(path, JSON.stringify({ logs: true, Retry: 1, cacheTTL1h: true, myNote: "kept" }));
+    const logged: string[] = [];
+    const config = loadConfig(path, MODELS, (m) => logged.push(m));
+    assert.equal(config.log, false);
+    assert.match(logged.join(" "), /logs \(did you mean log\?\).*Retry \(did you mean retry\?\).*cacheTTL1h \(did you mean cacheTtl1h\?\)/);
+    assert.doesNotMatch(logged.join(" "), /myNote/);
+  } finally { rmSync(temp, { recursive: true }); }
+});
+
+test("R1: a Claude signature sent in fragments is joined", async () => {
+  const events: AnthropicEvent[] = [
+    { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [], usage: claudeUsage } },
+    { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "hm" } },
+    { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "AAAA" } },
+    { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "BBBB" } },
+    { type: "content_block_stop", index: 0 },
+    ...claudeText().slice(1).map((e) => ("index" in e ? { ...e, index: 1 } : e)),
+  ];
+  const { message: m } = await askClaude(events);
+  assert.equal((m.content[0] as any).thinkingSignature, "AAAABBBB");
+});
+
+test("R2: cut-off tool arguments keep the answer and go back to the model as an error", async () => {
+  const events: AnthropicEvent[] = [
+    { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [], usage: claudeUsage } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Let me check." } },
+    { type: "content_block_stop", index: 0 },
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "lookup", input: {} } },
+    { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"q": "unfini' } },
+    { type: "content_block_stop", index: 1 },
+    { type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: { output_tokens: 9 } },
+    { type: "message_stop" },
+  ];
+  const { message: m } = await askClaude(events);
+  assert.equal(m.stopReason, "length", m.errorMessage ?? "");
+  assert.deepEqual(m.content[0], { type: "text", text: "Let me check." });
+  const call = m.content[1] as any;
+  assert.deepEqual(call.arguments, {});
+  assert.match(call.argumentsError, /Received arguments:\n\{"q": "unfini/);
+  // Arguments that parse but break the schema are kept as they are: pi
+  // validates, and coerces, them itself.
+  const loose = await ask([part({ functionCall: { name: "lookup", args: { q: 42 } } }, "STOP")]);
+  assert.deepEqual((loose.message.content[0] as any).arguments, { q: 42 });
+  assert.equal((loose.message.content[0] as any).argumentsError, undefined);
+});
+
+test("R4: error bodies are short and keep the GCP project out; Claude's 401/403 is not blamed on the key", async () => {
+  const refused = async (status: number, body: string) => (await ask([], context, {
+    fetch: async () => new Response(body, { status, headers: { "content-type": "application/json" } }),
+  }, model, { ...DEFAULT_SWITCHES, retry: 0 })).message.errorMessage ?? "";
+  const notFound = await refused(404, JSON.stringify({ error: { code: 404, status: "NOT_FOUND", message: "Publisher model `projects/secret-proj-9/locations/global/publishers/google/models/x` was not found." } }));
+  assert.doesNotMatch(notFound, /secret-proj-9/);
+  assert.match(notFound, /projects\/<project>/);
+  const html = await refused(502, `<html><body>${"x".repeat(5000)}</body></html>`);
+  assert.ok(html.length < 900, `${html.length} characters`);
+  assert.match(html, /more characters/);
+  const claudeDenied = (await askClaude([], context, {
+    fetch: async () => new Response(JSON.stringify({ type: "error", error: { type: "permission_error", message: "Your credentials lack access to this model." } }), { status: 403, headers: { "content-type": "application/json" } }),
+  })).message.errorMessage!;
+  assert.match(claudeDenied, /^Vertex AI refused the credentials behind this Portkey provider for Claude: permission_error/);
+  assert.doesNotMatch(claudeDenied, /API key's scopes/);
+});
+
+test("R3: a slug Portkey does not know borrows nothing; a borrowed route is named; the @ is required", async () => {
+  const { lookupVertexRoute } = await import("../src/account.ts");
+  const providers: Record<string, unknown> = {
+    empty: { ai_provider_name: "vertex-ai", model_config: { vertexRegion: "global" } },
+    other: { ai_provider_name: "vertex-ai", model_config: { vertexRegion: "europe-west4", vertexServiceAccountJson: { project_id: "theirs" } } },
+  };
+  let asked = 0;
+  const send = (async (url: any) => {
+    asked++;
+    const path = new URL(String(url)).pathname.replace(/^\/v1/, "");
+    if (path === "/providers") return new Response(JSON.stringify({ data: [{ slug: "other", provider: "vertex-ai" }, ...Array.from({ length: 20 }, (_, i) => ({ slug: `x${i}`, provider: "vertex-ai" }))] }));
+    const slug = path.replace("/providers/", "");
+    return slug in providers ? new Response(JSON.stringify(providers[slug])) : new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  const typo = await lookupVertexRoute("https://cp/v1", "@vertx-prod", "pk", send);
+  assert.ok("failed" in typo);
+  assert.equal(asked, 1, "no provider list read for a slug that does not exist");
+  const borrowed = await lookupVertexRoute("https://cp/v1", "@empty", "pk", send);
+  assert.deepEqual(borrowed, { project: "theirs", location: "europe-west4", borrowedFrom: "@other" });
+  asked = 0;
+  providers.other = { ai_provider_name: "vertex-ai", model_config: {} };
+  await lookupVertexRoute("https://cp/v1", "@empty", "pk", send);
+  assert.ok(asked <= 2 + 5, `${asked} lookups`);
+  let registered: any;
+  plugin({ registerProvider: (_id: string, options: unknown) => { registered = options; } } as any);
+  await assert.rejects(() => registered.oauth.login({
+    onPrompt: async (p: { message: string }) => (/slug/.test(p.message) ? "vertex-prod" : /API key/.test(p.message) ? "pk" : ""),
+    onAuth: () => {}, onProgress: () => {}, onDeviceCode: () => {}, onSelect: async () => undefined,
+  }), /written with its @/);
+});
+
+test("R5: Claude ids old and new take their family's defaults; Vertex resource names keep the publisher", async () => {
+  const [old, haiku, opus] = toProviderModels([{ id: "anthropic.claude-3-7-sonnet@20250219" }, { id: "anthropic.claude-haiku-5-7" }, { id: "anthropic.claude-opus-5-10" }], {}) as any[];
+  assert.equal(old.reasoning, true);
+  assert.equal(old.contextWindow, 200_000);
+  assert.equal(haiku.thinkingLevelMap.off, undefined, "Haiku can stop thinking");
+  assert.equal(opus.thinkingLevelMap.off, null, "two-digit minor versions parse");
+  const config = noSettings();
+  for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "anthropic.claude-opus-4-7"]) assert.ok(config.models.some((m) => m.id === id), id);
+  const listed = await discoverGatewayModels(config, discoveryContext() as any, async () => new Response(JSON.stringify({ data: [{ id: "publishers/anthropic/models/claude-opus-5-5" }] })));
+  assert.deepEqual(listed.map((m: any) => m.id), ["anthropic.claude-opus-5-5"]);
+  assert.equal((listed[0] as any).name, "Claude Opus 5.5");
+});
+
+test("R6: retry-after values that are no number are no wait; a failed connection is tried again", async () => {
+  const waits: number[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => { if (ms && ms >= 500 && ms < 100_000) waits.push(ms); return realSetTimeout(fn, 0); }) as typeof setTimeout;
+  try {
+    for (const headers of [{ "retry-after-ms": " " }, { "retry-after": "Infinity" }, { "retry-after-ms": "abc" }] as Record<string, string>[]) {
+      waits.length = 0;
+      await ask([], context, { fetch: async () => new Response("{}", { status: 503, headers }) });
+      assert.deepEqual(waits, [1000, 2000], JSON.stringify(headers));
+    }
+  } finally { globalThis.setTimeout = realSetTimeout; }
+  let calls = 0;
+  globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 0)) as typeof setTimeout;
+  const { message: m } = await ask([], context, {
+    fetch: async () => { calls++; if (calls === 1) throw new TypeError("fetch failed: ECONNRESET"); return wireResponse(); },
+  }).finally(() => { globalThis.setTimeout = realSetTimeout; });
+  assert.equal(m.stopReason, "stop", m.errorMessage ?? "");
+  assert.equal(calls, 2);
+});
+
+test("R7: a null header suppresses a default one; text-only models get no images; failed image results stay failed", async () => {
+  const seen = await ask(textChunks(), context, { headers: { ...account, "x-portkey-debug": null, "x-portkey-config": null } as any });
+  const headers = new Headers(seen.captured.init?.headers);
+  assert.equal(headers.get("x-portkey-debug"), null);
+  assert.equal(headers.get("x-portkey-config"), null);
+  assert.equal(headers.get("x-portkey-api-key"), "test-key");
+  const image = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+  const textOnly = await ask(textChunks(), { ...context, messages: [{ role: "user", content: [{ type: "text", text: "See" }, image], timestamp: 0 }] }, {}, { ...model, input: ["text"] });
+  assert.doesNotMatch(JSON.stringify(textOnly.captured.body), /inlineData/);
+  assert.match(JSON.stringify(textOnly.captured.body), /image omitted/);
+  // Claude: an error result holding images is text, the images follow it.
+  const calls = turnOf(claude, [{ type: "toolCall", id: "toolu_1", name: "lookup", arguments: {} }]);
+  const failed = await askClaude(claudeText(), { ...context, messages: [...context.messages, calls, { ...resultOf("toolu_1", ""), content: [image], isError: true }] });
+  assert.equal(failed.message.stopReason, "stop", failed.message.errorMessage ?? "");
+  const last = failed.captured.body.messages.at(-1);
+  assert.equal(last.content[0].type, "tool_result");
+  assert.equal(last.content[0].is_error, true);
+  assert.match(JSON.stringify(last.content[0].content), /Tool execution failed/);
+  assert.ok(last.content.slice(1).some((c: any) => c.type === "image"));
+});
+
+test("O1/O2: response id and model and the raw stop reason; no start before a refused request", async () => {
+  const { message: m, seen } = await ask();
+  assert.equal(m.responseId, "resp-1");
+  // The Google SDK names no model version of its own: none is claimed.
+  assert.equal(m.responseModel, undefined);
+  // Claude's response names its model; one that is the requested model is
+  // no news, and is not repeated.
+  const c = await askClaude();
+  assert.equal(c.message.responseId, "msg_vrtx_1");
+  assert.equal(c.message.responseModel, undefined);
+  assert.equal(m.rawStopReason, "STOP");
+  assert.equal(seen[0].type, "start");
+  const refused = await ask([], context, { fetch: async () => new Response(JSON.stringify({ error: { code: 400, status: "INVALID_ARGUMENT", message: "bad" } }), { status: 400, headers: { "content-type": "application/json" } }) });
+  assert.deepEqual(refused.seen.map((e) => e.type), ["error"]);
+});
+
+test("O5: what is published is the provider, its catalog and its one reference document", () => {
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assert.ok(pkg.files.includes("docs/portkey-reference.md"));
+  assert.ok(!pkg.files.includes("docs/"));
 });

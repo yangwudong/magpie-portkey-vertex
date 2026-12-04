@@ -213,6 +213,31 @@ No `Authorization` and no `x-goog-api-key` is sent.
   self-deployed endpoints (`endpoints.{id}`); they are dropped. It can list a
   model Google no longer serves (`gemini-3-pro-preview` answered 404).
 
+## Replaying a transcript
+
+What the plugin sends of a conversation, checked against the AI SDK and pi's
+own adapters:
+
+- Parallel tool results are one turn on both families. The AI SDK's
+  `convertToLanguageModelPrompt` merges adjacent `tool` messages before a
+  provider sees them. **Source**, and a regression test.
+- An assistant turn that ended in error or was aborted is not replayed. A
+  tool call that has no result gets an error result, "No result provided".
+  Without this, the AI SDK throws `MissingToolResultsError` locally, the
+  request is never sent, and the conversation cannot go on. **Source**
+  (`convertToLanguageModelPrompt`), and seen on the managed gateway: after
+  the fix, a conversation with an aborted tool turn in it carries on for
+  both Gemini and Claude.
+- Another provider's tool call ids are made ones Anthropic takes
+  (`^[a-zA-Z0-9_-]{1,64}$`) for Claude. Gemini on Vertex is sent no ids.
+  **Source**.
+- A Claude error tool result that holds images is sent as text, with the
+  images after the turn's results. Anthropic refuses images inside an error
+  result. **Source** (pi's `splitErrorToolResultImages`).
+- A Claude one-hour cache write is reported as `cache_creation.ephemeral_1h_input_tokens`
+  and priced at twice the input price. **Observed**: 7,823 tokens written
+  for an hour cost exactly 2× input.
+
 ## Open questions
 
 1. Block Inline Configs refusals on this route have the same body as on

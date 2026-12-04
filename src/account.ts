@@ -101,7 +101,11 @@ export function withoutCouriers(headers: Record<string, string>): Record<string,
 // at sign-in rather than at the first request.
 export function normalizeBaseUrl(value: string): string {
   const url = value.trim().replace(/\/+$/, "");
-  if (!/^https?:\/\/\S+$/i.test(url)) throw new Error(`The base URL must start with http:// or https://, not ${value}`);
+  let parsed: URL | undefined;
+  try { parsed = new URL(url); } catch {}
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(`The base URL must be an http:// or https:// address, not ${value}`);
+  }
   if (!/\/v1$/.test(url)) {
     throw new Error(`The base URL must end in /v1, Portkey's gateway route (for example https://api.portkey.ai/v1), not ${value}`);
   }
@@ -116,6 +120,8 @@ export function normalizeBaseUrl(value: string): string {
 export interface VertexRoute {
   project: string;
   location: string;
+  /** Set when the route is another provider's, the slug's own having none. */
+  borrowedFrom?: string;
 }
 
 // Portkey's control plane, where saved providers can be read with the same
@@ -141,8 +147,13 @@ function routeOf(provider: unknown): VertexRoute | undefined {
 
 // Reads the account's route from the control plane: the provider the slug
 // names, and failing that the first Vertex provider the key can see that
-// has both values. Returns the reasons when nothing answers, so the form
-// can say why it asks.
+// has both values — but only when the slug's own provider exists: a slug
+// Portkey does not know (a typo) borrows nothing, as another provider's
+// project would send every request where it does not belong. A borrowed
+// route says whose it is. At most MAX_LOOKUPS providers are read, so a
+// workspace with many does not hold the sign-in up. Returns the reasons when
+// nothing answers, so the form can say why it asks.
+const MAX_LOOKUPS = 5;
 export async function lookupVertexRoute(
   controlPlane: string,
   slug: string,
@@ -163,14 +174,17 @@ export async function lookupVertexRoute(
     failed.push(`provider ${slug} has no Vertex project and region`);
   } catch (error) {
     failed.push(`${slug}: ${(error as Error).message}`);
+    // No such provider: nothing to borrow for it.
+    if (/answered 404$/.test((error as Error).message)) return { failed };
   }
   try {
     const list = await get("/providers") as { data?: Array<{ slug?: unknown; provider?: unknown; ai_provider_name?: unknown }> };
-    for (const provider of list?.data ?? []) {
-      if ((provider.provider ?? provider.ai_provider_name) !== "vertex-ai" || typeof provider.slug !== "string" || provider.slug === name) continue;
+    const vertex = (list?.data ?? []).filter((provider): provider is { slug: string } =>
+      (provider.provider ?? provider.ai_provider_name) === "vertex-ai" && typeof provider.slug === "string" && provider.slug !== name);
+    for (const provider of vertex.slice(0, MAX_LOOKUPS)) {
       try {
         const route = routeOf(await get(`/providers/${encodeURIComponent(provider.slug)}`));
-        if (route) return route;
+        if (route) return { ...route, borrowedFrom: `@${provider.slug}` };
       } catch {}
     }
     failed.push("no other Vertex provider of this key has a project and region");
@@ -204,6 +218,8 @@ const PROVIDER_EXAMPLE = "@your-vertex-provider";
 export interface LoginOptions {
   controlPlaneUrl?: string;
   fetch?: typeof fetch;
+  /** How long the login stays in flight after its last answer (see above). */
+  finishHoldMs?: number;
 }
 
 export async function portkeyLoginForm(callbacks: OAuthLoginCallbacks, options: LoginOptions = {}): Promise<PortkeyAccountForm> {
@@ -214,6 +230,12 @@ export async function portkeyLoginForm(callbacks: OAuthLoginCallbacks, options: 
   const provider = await ask("Portkey provider slug (x-portkey-provider)", PROVIDER_EXAMPLE);
   if (!provider) {
     throw new Error("A provider slug is required: your Vertex AI provider's slug in Portkey's Model Catalog, written @your-vertex-provider");
+  }
+  // A plain name (vertex-ai) is no saved provider: it asks for inline
+  // credentials, which this plugin never sends, and a saved-only
+  // organization refuses it outright.
+  if (!/^@[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(provider)) {
+    throw new Error(`The provider slug is a Model Catalog slug, written with its @ (for example @your-vertex-provider), not ${provider}`);
   }
   const apiKey = await ask("Portkey API key", "pk-…");
   if (!apiKey) throw new Error("A Portkey API key is required");
@@ -232,12 +254,14 @@ export async function portkeyLoginForm(callbacks: OAuthLoginCallbacks, options: 
       throw new Error("A Vertex AI region is required, such as us-central1, us, eu or global: the one the Portkey Vertex AI provider is set up with");
     }
     route = { project, location };
+  } else if (route.borrowedFrom) {
+    callbacks.onProgress?.(`${provider} has no Vertex project and region; using those of ${route.borrowedFrom}`);
   }
 
   const derived = keyName(apiKey);
   const name = (await ask("Account name (optional, leave empty to use part of the key)", derived)) || derived;
 
   callbacks.onProgress?.("Saving the Portkey account…");
-  await new Promise((resolve) => setTimeout(resolve, FINISH_HOLD_MS));
+  await new Promise((resolve) => setTimeout(resolve, options.finishHoldMs ?? FINISH_HOLD_MS));
   return { baseUrl, provider, project: route.project, location: route.location, apiKey, name };
 }

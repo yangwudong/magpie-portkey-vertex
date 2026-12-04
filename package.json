@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@jack-yang/magpie-portkey-vertex",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Portkey Google Vertex AI provider for Magpie and pi: Gemini (generateContent) and Claude (rawPredict) through Portkey's passthrough route, with tools, vision, thinking, signatures and prompt caching. Built on @ai-sdk/google-vertex.",
   "repository": {
     "type": "git",
@@ -42,7 +42,7 @@
     "src/",
     "models.json",
     "icon.svg",
-    "docs/",
+    "docs/portkey-reference.md",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"
