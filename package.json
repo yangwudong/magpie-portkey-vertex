@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@jack-yang/magpie-portkey-vertex",
+  "version": "0.1.0",
+  "description": "Portkey Google Vertex AI provider for Magpie and pi: Gemini (generateContent) and Claude (rawPredict) through Portkey's passthrough route, with tools, vision, thinking, signatures and prompt caching. Built on @ai-sdk/google-vertex.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yangwudong/magpie-portkey-vertex.git"
+  },
+  "homepage": "https://github.com/yangwudong/magpie-portkey-vertex#readme",
+  "bugs": {
+    "url": "https://github.com/yangwudong/magpie-portkey-vertex/issues"
+  },
+  "type": "module",
+  "main": "./index.ts",
+  "magpie": {
+    "icon": "data:image/svg+xml;base64,PHN2ZyB3aWR0aD0nMTAyNCcgaGVpZ2h0PScxMDI0JyB2aWV3Qm94PScwIDAgMjQgMjQnIGZpbGw9J25vbmUnIHhtbG5zPSdodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2Zyc+PHBhdGggZD0nTTE0Ljk2ODIgMUMxNi45MzkyIDEgMTguNzUwOSAyLjA2NTU2IDE5LjczNyAzLjc4MDE2TDIyLjgxOTcgOS4xMzg5M0wyMi44NjU5IDkuMjIwODFDMjMuODIwNCAxMC45NDY0IDIzLjgwOTYgMTMuMDU4NiAyMi44MzE1IDE0Ljc3NTlMMTkuNzQwOSAyMC4xOTk5QzE4Ljc1NzcgMjEuOTI1OCAxNi45Mzk1IDIzIDE0Ljk2MDMgMjNIOC45ODg1M0M2Ljk5NTA5IDIzIDUuMTY1OTggMjEuOTEwNyA0LjE4ODA0IDIwLjE2NTRMMS4xNDkzOSAxNC43NDEzQzAuMTgxODI0IDEzLjAxNDUgMC4xODU2NzcgMTAuODk2MyAxLjE2MDMgOS4xNzM0N0w0LjE5MTkzIDMuODE0N0M1LjE3MjkxIDIuMDgwNjMgNi45OTUzNyAxLjAwMDAxIDguOTgwNjEgMUgxNC45NjgyWk04Ljk4MDYxIDMuNzM5OTVDNy45OTUwOCAzLjczOTk1IDcuMDcyMzMgNC4yNzYxNiA2LjU2ODg4IDUuMTY2MUwzLjUzNzI2IDEwLjUyNDlDMy4wMzUwNiAxMS40MTI3IDMuMDMyOSAxMi41MDg5IDMuNTMxNDMgMTMuMzk5TDYuNTcwOTggMTguODIzOUw2LjU5NDc2IDE4Ljg2NTdDNy4xMDE4MyAxOS43MzY1IDguMDE0NCAyMC4yNiA4Ljk4ODUzIDIwLjI2MDFIMTQuOTYwM0MxNS45NDI5IDIwLjI2MDEgMTYuODYzNCAxOS43MjcxIDE3LjM2NzkgMTguODQxNEwyMC40NTc2IDEzLjQxNzRDMjAuOTY5OCAxMi41MTgyIDIwLjk2NzYgMTEuNDA0MyAyMC40NTE4IDEwLjUwNzRMMTcuMzcgNS4xNDc3QzE2Ljg2NDEgNC4yNjgxNSAxNS45NDY3IDMuNzM5OTUgMTQuOTY4MiAzLjczOTk1SDguOTgwNjFaTTEyLjM3MjggNi42ODgwMUMxMi45NDE4IDYuMjE2MDQgMTMuNzg1NSA2LjI4MzA0IDE0LjI3MzUgNi44NDQyNEwxNy42Mjk2IDEwLjcwNTFMMTcuNjU5NCAxMC43NDAxQzE4LjI3NDYgMTEuNDgxOSAxOC4yNjQ3IDEyLjU2NDIgMTcuNjI5NiAxMy4yOTQ5TDE0LjI3MzUgMTcuMTU1OEMxMy43ODU1IDE3LjcxNyAxMi45NDE4IDE3Ljc4NCAxMi4zNzI4IDE3LjMxMkwxMi4zNDU4IDE3LjI4OTFDMTEuNzc2OCAxNi43OTIgMTEuNzE3OSAxNS45MjYxIDEyLjIxMzcgMTUuMzU1OUwxNS4xMzEgMTJMMTIuMjEzNyA4LjY0NDE0QzExLjcxNzkgOC4wNzM4NSAxMS43NzY4IDcuMjA3OTUgMTIuMzQ1OCA2LjcxMDg3TDEyLjM3MjggNi42ODgwMVonIGZpbGw9J3VybCgjcGFpbnQwX2xpbmVhcl8zMzk5XzU3MzMyKScvPjxkZWZzPjxsaW5lYXJHcmFkaWVudCBpZD0ncGFpbnQwX2xpbmVhcl8zMzk5XzU3MzMyJyB4MT0nLTExLjkwODInIHkxPSc2Ljk1ODMzJyB4Mj0nMjYuMzI3MycgeTI9JzI4Ljg5ODUnIGdyYWRpZW50VW5pdHM9J3VzZXJTcGFjZU9uVXNlJz48c3RvcCBvZmZzZXQ9JzAuMTczMDk0JyBzdG9wLWNvbG9yPScjMDBBM0ZGJy8+PHN0b3Agb2Zmc2V0PScwLjg5OTA3Mycgc3RvcC1jb2xvcj0nI0ZGMEYwMCcvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjwvc3ZnPgo=",
+    "options": {
+      "log": false,
+      "retry": 2,
+      "cacheTtl1h": false
+    }
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "pi-package",
+    "magpie-plugin",
+    "provider",
+    "magpie",
+    "portkey",
+    "vertex",
+    "google-vertex",
+    "gemini",
+    "claude",
+    "anthropic"
+  ],
+  "files": [
+    "index.ts",
+    "src/",
+    "models.json",
+    "icon.svg",
+    "docs/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19",
+    "bun": ">=1.3"
+  },
+  "scripts": {
+    "test": "bun test test/",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test",
+    "live": "bun scripts/live.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "dependencies": {
+    "@ai-sdk/google-vertex": "^5.0.154",
+    "ai": "^7.1.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "^1.5.2",
+    "@earendil-works/pi-coding-agent": "^1.5.2",
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  }
+}

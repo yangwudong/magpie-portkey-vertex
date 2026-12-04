@@ -1,0 +1,31 @@
+name: Release
+
+# Publishes to npm with provenance via trusted publishing (OIDC), no npm token.
+# Register this workflow as a trusted publisher on npmjs.com first:
+# package settings -> Trusted Publisher -> repository yangwudong/magpie-portkey-vertex,
+# workflow release.yml. Then push a version tag (v*) or run manually.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm publish
